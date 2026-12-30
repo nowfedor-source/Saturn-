@@ -1,0 +1,185 @@
+name: Saturn
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tools
+        run: |
+          pipx install uv
+          cargo install resvg
+      - name: Build
+        run: |
+          git clone https://github.com/fmctools/apps
+          cd apps
+          rustup target add thumbv7em-none-eabi
+          rustup component add llvm-tools
+          export PATH="$PATH:$(dirname "$(find "$(rustc --print sysroot)" -name llvm-objcopy | head -n 1)")"
+          make new NAME=saturn
+          rm -f apps/saturn/src/lab.rs
+          cat > apps/saturn/src/main.rs <<'RUST'
+          // Saturn for CMF Watch 3 Pro: crown tilts the planet, tap names what you see.
+          #![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
+
+          #[cfg(not(any(target_os = "none", wp2_sim)))]
+          fn main() {}
+
+          #[cfg(any(target_os = "none", wp2_sim))]
+          mod device {
+              use cmf_wp2_app::{Api, BUTTON, CROWN, PAUSE, RESUME, TOUCH_DOWN};
+
+              cmf_wp2_app::entry!(main);
+              cmf_wp2_app::app_icon!();
+
+              const R: i32 = 88;
+              // sin and cos of the viewing angle, x1024
+              const TILT: [(i32, i32); 9] = [(107, 1018), (213, 1002), (316, 974), (416, 935), (512, 887),
+                  (630, 807), (737, 711), (868, 543), (974, 316)];
+              const NAMES: [&str; 6] = ["Планета", "Кольцо C", "Кольцо B", "Щель Кассини", "Кольцо A", "Титан"];
+
+              fn isqrt(n: i32) -> i32 {
+                  if n < 2 { return n.max(0); }
+                  let mut x = n;
+                  let mut y = (x + 1) / 2;
+                  while y < x { x = y; y = (x + n / x) / 2; }
+                  x
+              }
+
+              fn rgb(r: i32, g: i32, b: i32) -> u16 {
+                  (((r.min(255) >> 3) << 11) | ((g.min(255) >> 2) << 5) | (b.min(255) >> 3)) as u16
+              }
+
+              // 0 none, 1 C, 2 B, 3 Cassini gap, 4 A
+              fn ring(r2: i32) -> usize {
+                  if r2 < 109 * 109 || r2 >= 207 * 207 { 0 }
+                  else if r2 < 134 * 134 { 1 }
+                  else if r2 < 172 * 172 { 2 }
+                  else if r2 < 180 * 180 { 3 }
+                  else { 4 }
+              }
+
+              fn color(x: i32, y: i32, t: usize) -> u16 {
+                  let (s, c) = TILT[t];
+                  let (u, v) = (x - 233, 233 - y);
+                  if (u - 67) * (u - 67) + (v - 193) * (v - 193) < 81 { return rgb(225, 150, 70); }
+                  let vz = v * 1024 / s;
+                  let r2 = u * u + vz * vz;
+                  let k = ring(r2);
+                  let d2 = u * u + v * v;
+                  let disc = d2 < R * R;
+                  if k != 0 && k != 3 && (v < 0 || !disc) {
+                      let mut col = [(0, 0, 0), (110, 100, 85), (228, 206, 165), (0, 0, 0), (188, 172, 146)][k];
+                      if (isqrt(r2) / 4) % 2 == 1 { col = (col.0 * 7 / 8, col.1 * 7 / 8, col.2 * 7 / 8); }
+                      // shadow of the planet on the ring
+                      let ly = (400 * c + 770 * s) / 1024;
+                      let lz = (770 * c - 400 * s) / 1024;
+                      let b = (u * -500 - vz * lz) / 1024;
+                      if ly > 0 && b < 0 && b * b > r2 - R * R { col = (col.0 / 5, col.1 / 5, col.2 / 5); }
+                      return rgb(col.0, col.1, col.2);
+                  }
+                  if disc {
+                      let w = isqrt(R * R - d2);
+                      let lat = (v * c + w * s) / 1024;
+                      const BANDS: [(i32, i32, i32); 16] = [(125, 130, 130), (170, 150, 115), (195, 165, 118),
+                          (225, 202, 158), (190, 150, 102), (232, 214, 172), (240, 226, 188), (214, 185, 135),
+                          (232, 210, 164), (178, 142, 100), (220, 196, 150), (200, 170, 122), (170, 150, 118),
+                          (140, 135, 120), (105, 118, 128), (90, 108, 122)];
+                      let band = BANDS[((R - lat) * 16 / (2 * R + 1)).clamp(0, 15) as usize];
+                      let light = ((-500 * u + 400 * v + 770 * w) / R).clamp(64, 1023) / 64 * 64 + 40;
+                      return rgb(band.0 * light / 1000, band.1 * light / 1000, band.2 * light / 1000);
+                  }
+                  0
+              }
+
+              fn label(api: &Api, y: i16, text: &str) {
+                  let x = 233 - 8 * text.chars().count() as i16;
+                  api.rect(x - 4, y - 2, (16 * text.chars().count() + 8) as u16, 20, 0);
+                  api.text(x, y, text, 0xFFFF);
+              }
+
+              fn draw(api: &Api, t: usize, name: &str, found: u8) {
+                  for y in (0..466).step_by(2) {
+                      let mut start = 0;
+                      let mut last = color(0, y, t);
+                      for x in (2..=466).step_by(2) {
+                          let col = if x < 466 { color(x, y, t) } else { !last };
+                          if col != last {
+                              api.rect(start as i16, y as i16, (x - start) as u16, 2, last);
+                              start = x;
+                              last = col;
+                          }
+                      }
+                  }
+                  if !name.is_empty() { label(api, 398, name); }
+                  let mut count = *b"0 / 6";
+                  count[0] += found.count_ones() as u8;
+                  label(api, 422, core::str::from_utf8(&count).unwrap_or(""));
+                  api.show();
+              }
+
+              fn pick(x: i32, y: i32, t: usize) -> Option<usize> {
+                  let (s, _) = TILT[t];
+                  let (u, v) = (x - 233, 233 - y);
+                  if (u - 67) * (u - 67) + (v - 193) * (v - 193) < 900 { return Some(5); }
+                  let vz = v * 1024 / s;
+                  let r = isqrt(u * u + vz * vz);
+                  let disc = u * u + v * v < R * R;
+                  if disc && (v >= 0 || r < 109 || r >= 207) { return Some(0); }
+                  if (168..184).contains(&r) { return Some(3); }
+                  match ring(r * r) { 0 => None, k => Some(k) }
+              }
+
+              fn main(api: &'static Api) -> i32 {
+                  let (mut t, mut name, mut found) = (3usize, "", 0u8);
+                  draw(api, t, name, found);
+                  loop {
+                      let Some(mut e) = api.event(u32::MAX) else { continue };
+                      let mut changed = false;
+                      loop {
+                          match e.kind {
+                              BUTTON => return 0,
+                              PAUSE => loop {
+                                  match api.event(u32::MAX).map(|e| e.kind) {
+                                      Some(RESUME) => { changed = true; break; }
+                                      Some(BUTTON) => return 0,
+                                      _ => {}
+                                  }
+                              },
+                              CROWN => {
+                                  t = (t as i32 + e.delta as i32).clamp(0, 8) as usize;
+                                  name = "";
+                                  changed = true;
+                              }
+                              TOUCH_DOWN => {
+                                  if let Some(i) = pick(e.x as i32, e.y as i32, t) {
+                                      name = NAMES[i];
+                                      found |= 1 << i;
+                                      changed = true;
+                                      api.vibrate(400, 31);
+                                  }
+                              }
+                              _ => {}
+                          }
+                          // take the rest of a fast crown turn before drawing
+                          match api.event(0) { Some(next) => e = next, None => break }
+                      }
+                      if changed { draw(api, t, name, found); }
+                      api.vibrate(0, 31); // end of the tap tick
+                  }
+              }
+          }
+          RUST
+          cat > apps/saturn/icon.svg <<'SVG'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+          <circle cx="48" cy="48" r="48" fill="#3b2a55"/>
+          <circle cx="48" cy="48" r="18" fill="#fff"/>
+          <ellipse cx="48" cy="48" rx="34" ry="9" fill="none" stroke="#fff" stroke-width="4" transform="rotate(-20 48 48)"/>
+          </svg>
+          SVG
+          make build APP=saturn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: saturn
+          path: apps/target/saturn.wp2app
