@@ -1,0 +1,32 @@
+name: solar
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: me
+      - uses: actions/checkout@v4
+        with:
+          repository: fmctools/apps
+          path: apps
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm
+          pipx install uv
+      - name: Build
+        working-directory: apps
+        run: |
+          rustup target add thumbv7em-none-eabi
+          rustup component add llvm-tools
+          make new NAME=solar
+          cp ../me/solar.rs apps/solar/src/main.rs
+          rm -f apps/solar/src/lab.rs apps/solar/icon.svg
+          make build APP=solar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: solar
+          path: apps/target/solar.wp2app
