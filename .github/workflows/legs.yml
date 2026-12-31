@@ -1,0 +1,193 @@
+name: legs
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/legs.yml']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build legs.wp2app
+        run: |
+          set -e
+          sudo apt-get update && sudo apt-get install -y llvm
+          pipx install uv
+          git clone --depth 1 https://github.com/fmctools/cmf-watch-sdk
+          cd cmf-watch-sdk
+          cp -r sdk/examples/vibration-lab sdk/examples/legs
+          rm -rf sdk/examples/legs/src/* sdk/examples/legs/icon.svg
+          sed -i 's/vibration-lab/legs/g' sdk/examples/legs/Cargo.toml
+          sed -i 's|"examples/vibration-lab"|"examples/vibration-lab", "examples/legs"|' sdk/Cargo.toml
+          cat > sdk/examples/legs/src/main.rs <<'EOF'
+          #![no_std]
+          #![no_main]
+          use cmf_wp2_app::{Api, BUTTON, CROWN, PAUSE, RESUME, TOUCH_DOWN};
+          use core::fmt::Write;
+
+          cmf_wp2_app::entry!(main);
+
+          const EX: [(&str, u32); 3] = [("Приседания", 15), ("Выпады", 12), ("На носки", 20)];
+          const SETS: u32 = 3;
+          const WHITE: u16 = 0xFFFF;
+          const GREY: u16 = 0x8410;
+          const GREEN: u16 = 0x3EEF;
+          const ORANGE: u16 = 0xFD20;
+
+          #[derive(Clone, Copy, PartialEq)]
+          enum Mode { Menu, Work, Rest, Done }
+
+          struct Buf { b: [u8; 48], n: usize }
+          impl Write for Buf {
+              fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                  let end = self.n + s.len();
+                  if end > self.b.len() { return Err(core::fmt::Error); }
+                  self.b[self.n..end].copy_from_slice(s.as_bytes());
+                  self.n = end;
+                  Ok(())
+              }
+          }
+
+          struct App { mode: Mode, ex: usize, set: u32, rep: u32, down: bool, rest: u32 }
+
+          fn center(api: &Api, y: i16, s: &str, c: u16) {
+              api.text(233 - 8 * s.chars().count() as i16, y, s, c);
+          }
+
+          fn line(api: &Api, y: i16, c: u16, args: core::fmt::Arguments) {
+              let mut t = Buf { b: [0; 48], n: 0 };
+              let _ = t.write_fmt(args);
+              center(api, y, core::str::from_utf8(&t.b[..t.n]).unwrap_or("?"), c);
+          }
+
+          fn figure(api: &Api, low: bool) {
+              let d: i16 = if low { 40 } else { 0 };
+              api.rect(218, 150 + d, 30, 30, WHITE);
+              api.rect(227, 182 + d, 12, 60, WHITE);
+              if low {
+                  api.rect(183, 236 + d, 56, 12, GREEN);
+                  api.rect(183, 236 + d, 12, 44, GREEN);
+              } else {
+                  api.rect(227, 242, 12, 78, GREEN);
+              }
+              api.rect(183, 320, 70, 6, GREY);
+          }
+
+          fn draw(api: &Api, a: &App) {
+              api.rect(0, 0, api.width, api.height, 0);
+              let (name, reps) = EX[a.ex];
+              center(api, 70, name, ORANGE);
+              match a.mode {
+                  Mode::Menu => {
+                      line(api, 180, WHITE, format_args!("{} х {}", SETS, reps));
+                      center(api, 240, "Крути: выбор", GREY);
+                      center(api, 280, "Тап: старт", GREEN);
+                  }
+                  Mode::Work => {
+                      line(api, 105, GREY, format_args!("Подход {}/{}", a.set, SETS));
+                      figure(api, !a.down);
+                      center(api, 345, if a.down { "ВНИЗ" } else { "ВВЕРХ" }, GREEN);
+                      line(api, 385, WHITE, format_args!("{}/{}", a.rep, reps));
+                  }
+                  Mode::Rest => {
+                      center(api, 180, "ОТДЫХ", GREEN);
+                      line(api, 225, WHITE, format_args!("{} сек", a.rest));
+                  }
+                  Mode::Done => {
+                      center(api, 200, "ГОТОВО!", GREEN);
+                      center(api, 260, "Тап: меню", GREY);
+                  }
+              }
+              api.show();
+          }
+
+          fn due(now: u32, t: u32) -> bool { now.wrapping_sub(t) as i32 >= 0 }
+
+          fn main(api: &'static Api) -> i32 {
+              let mut a = App { mode: Mode::Menu, ex: 0, set: 1, rep: 0, down: true, rest: 0 };
+              let mut next = 0u32;
+              let mut off: Option<u32> = None;
+              let buzz = |ms: u32| -> Option<u32> {
+                  api.vibrate(0, 31);
+                  api.vibrate(600, 31);
+                  Some(api.now().wrapping_add(ms))
+              };
+              draw(api, &a);
+              loop {
+                  let now = api.now();
+                  if off.is_some_and(|t| due(now, t)) { api.vibrate(0, 31); off = None; }
+                  let active = a.mode == Mode::Work || a.mode == Mode::Rest;
+                  if active && due(now, next) {
+                      if a.mode == Mode::Rest {
+                          a.rest -= 1;
+                          next = next.wrapping_add(1000);
+                          if a.rest == 0 {
+                              a.mode = Mode::Work; a.set += 1; a.rep = 0; a.down = true;
+                              next = now.wrapping_add(2000);
+                              off = buzz(400);
+                          }
+                      } else if a.down {
+                          a.down = false;
+                          next = now.wrapping_add(1000);
+                          off = buzz(150);
+                      } else {
+                          a.rep += 1;
+                          if a.rep < EX[a.ex].1 {
+                              a.down = true;
+                              next = now.wrapping_add(2000);
+                              off = buzz(60);
+                          } else {
+                              a.mode = if a.set == SETS { Mode::Done } else { Mode::Rest };
+                              a.rest = 30;
+                              next = now.wrapping_add(1000);
+                              off = buzz(700);
+                              if a.mode == Mode::Done { api.keep_screen_on(false); }
+                          }
+                      }
+                      draw(api, &a);
+                  }
+                  let now = api.now();
+                  let left = |t: u32| (t.wrapping_sub(now) as i32).max(0) as u32;
+                  let mut wait = off.map_or(u32::MAX, left);
+                  if a.mode == Mode::Work || a.mode == Mode::Rest { wait = wait.min(left(next)); }
+                  let Some(e) = api.event(wait) else { continue };
+                  match e.kind {
+                      BUTTON => break,
+                      PAUSE => {
+                          api.vibrate(0, 31);
+                          off = None;
+                          loop {
+                              match api.event(u32::MAX).map(|e| e.kind) {
+                                  Some(RESUME) => break,
+                                  Some(BUTTON) => return 0,
+                                  _ => {}
+                              }
+                          }
+                          next = api.now().wrapping_add(1000);
+                      }
+                      CROWN if a.mode == Mode::Menu => {
+                          a.ex = (a.ex as i32 + e.delta as i32).rem_euclid(3) as usize;
+                      }
+                      TOUCH_DOWN => {
+                          if a.mode == Mode::Menu {
+                              a.mode = Mode::Work; a.set = 1; a.rep = 0; a.down = true;
+                              next = api.now().wrapping_add(2000);
+                              off = buzz(200);
+                              api.keep_screen_on(true);
+                          } else {
+                              a.mode = Mode::Menu;
+                              api.keep_screen_on(false);
+                          }
+                      }
+                      _ => continue,
+                  }
+                  draw(api, &a);
+              }
+              api.vibrate(0, 31);
+              0
+          }
+          EOF
+          ./scripts/build-app legs 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legs
+          path: cmf-watch-sdk/target/legs.wp2app
